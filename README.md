@@ -22,6 +22,19 @@ composer require danog/ipc
 `connect()` takes the same URI as the server, whatever the transport: on Windows, and with TCP, the URI is a file
 holding the endpoint.
 
+## Security
+
+Data is sent with `serialize()` by default, so each end can make the other create any object. Unless you trust the
+processes that can connect, give both ends another serializer of
+[`amphp/serialization`](https://github.com/amphp/serialization), limit who can connect, and how much they can send:
+
+```php
+$serializer = JsonSerializer::withAssociativeArrays();
+
+$server = listen($uri, $serializer, maxLength: 1_000_000, permissions: 0600); // no TCP, only this user can connect
+$client = connect($uri, serializer: $serializer, maxLength: 1_000_000);
+```
+
 ## Example
 
 Server:

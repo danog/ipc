@@ -7,31 +7,44 @@ use Amp\ByteStream\WritableResourceStream;
 use Amp\Cancellation;
 use Amp\CancelledException;
 use Amp\CompositeCancellation;
+use Amp\DeferredFuture;
 use Amp\Ipc\Sync\ChannelInitAck;
 use Amp\Ipc\Sync\ChannelledSocket;
+use Amp\Serialization\Serializer;
 use Amp\TimeoutCancellation;
 use AssertionError;
-
-use function Amp\async;
+use Revolt\EventLoop;
 
 /**
  * Create IPC server.
  *
  * @param string $uri Local endpoint on which to listen for requests
- *
+ * @param ?Serializer $serializer The serializer that the clients use too, see IpcServer
+ * @param int $maxLength The longest packet to accept in bytes, 0 for no limit
+ * @param ?int $permissions The permissions of the UNIX socket or FIFO, see IpcServer
  */
-function listen(string $uri): IpcServer
-{
-    return new IpcServer($uri);
+function listen(
+    string $uri,
+    ?Serializer $serializer = null,
+    int $maxLength = 0,
+    ?int $permissions = null,
+): IpcServer {
+    return new IpcServer($uri, IpcServer::TYPE_AUTO, $serializer, $maxLength, $permissions);
 }
 
 /**
  * Connect to IPC server.
  *
  * @param string $uri URI
+ * @param ?Serializer $serializer The serializer of the server
+ * @param int $maxLength The longest packet to accept in bytes, 0 for no limit
  */
-function connect(string $uri, ?Cancellation $cancellation = null): ChannelledSocket
-{
+function connect(
+    string $uri,
+    ?Cancellation $cancellation = null,
+    ?Serializer $serializer = null,
+    int $maxLength = 0,
+): ChannelledSocket {
     if (!\file_exists($uri)) {
         throw new \RuntimeException("The endpoint does not exist!");
     }
@@ -48,22 +61,20 @@ function connect(string $uri, ?Cancellation $cancellation = null): ChannelledSoc
                     $socket = connectUnixWindows(\substr($uri, 7));
                     return new ChannelledSocket(
                         new ReadableResourceStream($socket),
-                        new WritableResourceStream($socket)
+                        new WritableResourceStream($socket),
+                        $serializer,
+                        $maxLength,
                     );
                 }
             } else {
                 $uri = "unix://$uri";
             }
-            if (!$socket = \stream_socket_client($uri, $errno, $errstr, 5, \STREAM_CLIENT_CONNECT)) {
-                $message = "Could not connect to IPC socket";
-                if ($error = \error_get_last()) {
-                    $message .= \sprintf(" Errno: %d; %s", $error["type"], $error["message"]);
-                }
-                throw new \RuntimeException($message);
-            }
+            $socket = connectStream($uri, $cancellation);
             return new ChannelledSocket(
                 new ReadableResourceStream($socket),
-                new WritableResourceStream($socket)
+                new WritableResourceStream($socket),
+                $serializer,
+                $maxLength,
             );
         }
 
@@ -115,10 +126,12 @@ function connect(string $uri, ?Cancellation $cancellation = null): ChannelledSoc
         $socket = new ChannelledSocket(
             new ReadableResourceStream($sockets[0]),
             new WritableResourceStream($sockets[1]),
+            $serializer,
+            $maxLength,
         );
 
         try {
-            $result = async($socket->receive(...))->await(
+            $result = $socket->receive(
                 $cancellation
                 ? new CompositeCancellation(
                     $cancellation,
@@ -138,6 +151,58 @@ function connect(string $uri, ?Cancellation $cancellation = null): ChannelledSoc
     } while (true);
 
     throw new AssertionError("Unreachable!");
+}
+
+/**
+ * Connect to a UNIX or TCP socket without blocking the event loop.
+ *
+ * @internal
+ *
+ * @return resource
+ */
+function connectStream(string $uri, ?Cancellation $cancellation)
+{
+    $errno = 0;
+    $errstr = '';
+    try {
+        $socket = @\stream_socket_client(
+            $uri,
+            $errno,
+            $errstr,
+            0,
+            \STREAM_CLIENT_CONNECT | \STREAM_CLIENT_ASYNC_CONNECT,
+        );
+    } catch (\Throwable $e) {
+        throw new \RuntimeException("Could not connect to IPC socket", 0, $e);
+    }
+    if (!$socket) {
+        throw new \RuntimeException("Could not connect to IPC socket Errno: $errno; $errstr");
+    }
+    \stream_set_blocking($socket, false);
+    if (!\str_starts_with($uri, 'tcp://')) {
+        return $socket;
+    }
+
+    $connected = new DeferredFuture;
+    $watcher = EventLoop::onWritable($socket, static function (string $watcher) use ($connected): void {
+        EventLoop::cancel($watcher);
+        $connected->complete();
+    });
+    try {
+        $timeout = new TimeoutCancellation(5);
+        $connected->getFuture()->await($cancellation ? new CompositeCancellation($cancellation, $timeout) : $timeout);
+    } catch (CancelledException $e) {
+        \fclose($socket);
+        $cancellation?->throwIfRequested();
+        throw new \RuntimeException("Could not connect to IPC socket: timeout", 0, $e);
+    } finally {
+        EventLoop::cancel($watcher);
+    }
+    if (\stream_socket_get_name($socket, true) === false) {
+        \fclose($socket);
+        throw new \RuntimeException("Could not connect to IPC socket");
+    }
+    return $socket;
 }
 
 /**

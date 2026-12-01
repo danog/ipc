@@ -7,6 +7,7 @@ use Amp\ByteStream\WritableResourceStream;
 use Amp\DeferredFuture;
 use Amp\Ipc\Sync\ChannelInitAck;
 use Amp\Ipc\Sync\ChannelledSocket;
+use Amp\Serialization\Serializer;
 use AssertionError;
 use Revolt\EventLoop;
 
@@ -44,9 +45,19 @@ class IpcServer
     /**
      * @param string       $uri  Local endpoint on which to listen for requests
      * @param self::TYPE_* $type Server type
+     * @param ?Serializer  $serializer The serializer that the clients use too. The default is serialize(): it lets the
+     *                                 clients create any object, so give one unless you trust them
+     * @param int          $maxLength The longest packet to accept in bytes, 0 for no limit
+     * @param ?int         $permissions The permissions of the UNIX socket or FIFO, such as 0600. TCP isn't used then,
+     *                                  since any user of the machine can connect to it. Not supported on Windows.
      */
-    public function __construct(string $uri = '', int $type = self::TYPE_AUTO)
-    {
+    public function __construct(
+        string $uri = '',
+        int $type = self::TYPE_AUTO,
+        ?Serializer $serializer = null,
+        int $maxLength = 0,
+        ?int $permissions = null,
+    ) {
         if (!$uri) {
             $suffix = \bin2hex(\random_bytes(10));
             $uri = \sys_get_temp_dir()."/amp-ipc-".$suffix.".sock";
@@ -64,6 +75,16 @@ class IpcServer
         if ($type === self::TYPE_AUTO) {
             $type = self::TYPE_UNIX | self::TYPE_FIFO | self::TYPE_TCP;
         }
+        if ($permissions !== null) {
+            if ($isWindows) {
+                throw new \RuntimeException("Permissions are not supported on Windows");
+            }
+            $type &= ~self::TYPE_TCP;
+            if (!$type) {
+                throw new \RuntimeException("Permissions are not supported with TCP");
+            }
+        }
+
         $types = [];
         // On Windows, UNIX sockets are created with ext-sockets and have no path length limit (see listenUnixWindows)
         if ($type & self::TYPE_UNIX && ($isWindows || \strlen($uri) <= 104)) {
@@ -89,7 +110,7 @@ class IpcServer
                 $errors[$type] = $error;
             } elseif ($type === self::TYPE_FIFO) {
                 try {
-                    if (!\posix_mkfifo($uri, 0777)) {
+                    if (!\posix_mkfifo($uri, $permissions ?? 0777)) {
                         $errors[$type] = "could not create the FIFO socket";
                         continue;
                     }
@@ -113,10 +134,16 @@ class IpcServer
                 $listenUri = $type === self::TYPE_TCP ? "tcp://127.0.0.1:0" : "unix://".$uri;
                 $errno = -1;
                 $errstr = 'no error';
+                // From the start, not with chmod() after it can be connected to
+                $umask = $permissions === null || $type === self::TYPE_TCP ? null : \umask(~$permissions & 0777);
                 try {
                     $this->server = \stream_socket_server($listenUri, $errno, $errstr, \STREAM_SERVER_BIND | \STREAM_SERVER_LISTEN) ?: null;
                 } catch (\Throwable $e) {
                     $errstr = "exception: $e";
+                } finally {
+                    if ($umask !== null) {
+                        \umask($umask);
+                    }
                 }
                 if ($this->server) {
                     if ($type === self::TYPE_TCP) {
@@ -155,7 +182,7 @@ class IpcServer
         /** @psalm-suppress UnsupportedPropertyReferenceUsage */
         $acceptor = &$this->acceptor;
         $listener = $this->listener;
-        $this->watcher = EventLoop::onReadable($this->server, static function (string $watcher, $server) use (&$acceptor, $type, $listener): void {
+        $this->watcher = EventLoop::onReadable($this->server, static function (string $watcher, $server) use (&$acceptor, $type, $listener, $serializer, $maxLength): void {
             if ($listener !== null) {
                 // The listener is non-blocking: a spurious wakeup returns null
                 if (!$client = acceptSocket($listener)) {
@@ -164,7 +191,9 @@ class IpcServer
                 $client = exportSocket($client);
                 $channel = new ChannelledSocket(
                     new ReadableResourceStream($client),
-                    new WritableResourceStream($client)
+                    new WritableResourceStream($client),
+                    $serializer,
+                    $maxLength,
                 );
             } elseif ($type === self::TYPE_FIFO) {
                 $length = \fread($server, 2);
@@ -207,7 +236,9 @@ class IpcServer
                 }
                 $channel = new ChannelledSocket(
                     new ReadableResourceStream($sockets[0]),
-                    new WritableResourceStream($sockets[1])
+                    new WritableResourceStream($sockets[1]),
+                    $serializer,
+                    $maxLength,
                 );
                 async($channel->send(...), new ChannelInitAck);
             } else {
@@ -222,7 +253,9 @@ class IpcServer
                 }
                 $channel = new ChannelledSocket(
                     new ReadableResourceStream($client),
-                    new WritableResourceStream($client)
+                    new WritableResourceStream($client),
+                    $serializer,
+                    $maxLength,
                 );
             }
 
