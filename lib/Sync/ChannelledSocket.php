@@ -2,11 +2,11 @@
 
 namespace Amp\Ipc\Sync;
 
-use Amp\Cancellation;
 use Amp\ByteStream\ReadableStream;
 use Amp\ByteStream\ResourceStream;
 use Amp\ByteStream\StreamException;
 use Amp\ByteStream\WritableStream;
+use Amp\Cancellation;
 use Amp\Serialization\Serializer;
 use SplQueue;
 
