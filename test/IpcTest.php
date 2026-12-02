@@ -263,8 +263,9 @@ class IpcTest extends AsyncTestCase
             $server = new IpcServer($shared.'\\uri', permissions: 0600);
             $path = \substr((string) \file_get_contents($server->getUri()), \strlen('unix://'));
             $acl = self::acl($path);
-            $this->assertStringNotContainsString('BUILTIN\\Users', $acl);
-            $this->assertStringContainsString(\trim((string) \shell_exec('whoami')).':(i)(f)', \strtolower($acl));
+            // One entry, for the current user
+            $this->assertSame(1, \substr_count($acl, ':('), $acl);
+            $this->assertStringContainsString(' '.\trim((string) \shell_exec('whoami')).':(', \strtolower($acl));
 
             $accepted = async($server->accept(...));
             $client = connect($server->getUri());
