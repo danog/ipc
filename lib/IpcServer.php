@@ -7,10 +7,13 @@ use Amp\ByteStream\WritableResourceStream;
 use Amp\DeferredFuture;
 use Amp\Ipc\Sync\ChannelInitAck;
 use Amp\Ipc\Sync\ChannelledSocket;
+use Amp\Process\Process;
+use Amp\Serialization\Serializer;
 use AssertionError;
 use Revolt\EventLoop;
 
 use function Amp\async;
+use function Amp\ByteStream\buffer;
 
 /**
  * @api
@@ -41,12 +44,26 @@ class IpcServer
     /** Path of the UNIX socket a Windows URI file points to */
     private ?string $socketPath = null;
 
+    /** Directory that only the current user can access, holding the socket on Windows */
+    private ?string $socketDirectory = null;
+
     /**
      * @param string       $uri  Local endpoint on which to listen for requests
      * @param self::TYPE_* $type Server type
+     * @param ?Serializer  $serializer The serializer that the clients use too. The default is serialize(): it lets the
+     *                                 clients create any object, so give one unless you trust them
+     * @param int          $maxLength The longest packet to accept in bytes, 0 for no limit
+     * @param ?int         $permissions The permissions of the UNIX socket or FIFO, such as 0600. TCP isn't used then,
+     *                                  since any user of the machine can connect to it. On Windows, only the current
+     *                                  user can be given permissions, and the socket needs ext-sockets.
      */
-    public function __construct(string $uri = '', int $type = self::TYPE_AUTO)
-    {
+    public function __construct(
+        string $uri = '',
+        int $type = self::TYPE_AUTO,
+        ?Serializer $serializer = null,
+        int $maxLength = 0,
+        ?int $permissions = null,
+    ) {
         if (!$uri) {
             $suffix = \bin2hex(\random_bytes(10));
             $uri = \sys_get_temp_dir()."/amp-ipc-".$suffix.".sock";
@@ -64,6 +81,17 @@ class IpcServer
         if ($type === self::TYPE_AUTO) {
             $type = self::TYPE_UNIX | self::TYPE_FIFO | self::TYPE_TCP;
         }
+        if ($permissions !== null) {
+            $type &= ~self::TYPE_TCP;
+            if (!$type) {
+                throw new \RuntimeException("Permissions are not supported with TCP");
+            }
+            // Windows has ACLs instead of groups: only the owner-only modes have an equivalent
+            if ($isWindows && $permissions & 0077) {
+                throw new \RuntimeException("On Windows, permissions can only be given to the current user, such as 0600");
+            }
+        }
+
         $types = [];
         // On Windows, UNIX sockets are created with ext-sockets and have no path length limit (see listenUnixWindows)
         if ($type & self::TYPE_UNIX && ($isWindows || \strlen($uri) <= 104)) {
@@ -82,14 +110,14 @@ class IpcServer
         $errors = [];
         foreach ($types as $type) {
             if ($type === self::TYPE_UNIX && $isWindows) {
-                $error = $this->listenUnixWindows();
+                $error = $this->listenUnixWindows($permissions !== null);
                 if ($error === null) {
                     break;
                 }
                 $errors[$type] = $error;
             } elseif ($type === self::TYPE_FIFO) {
                 try {
-                    if (!\posix_mkfifo($uri, 0777)) {
+                    if (!\posix_mkfifo($uri, $permissions ?? 0777)) {
                         $errors[$type] = "could not create the FIFO socket";
                         continue;
                     }
@@ -113,10 +141,16 @@ class IpcServer
                 $listenUri = $type === self::TYPE_TCP ? "tcp://127.0.0.1:0" : "unix://".$uri;
                 $errno = -1;
                 $errstr = 'no error';
+                // From the start, not with chmod() after it can be connected to
+                $umask = $permissions === null || $type === self::TYPE_TCP ? null : \umask(~$permissions & 0777);
                 try {
                     $this->server = \stream_socket_server($listenUri, $errno, $errstr, \STREAM_SERVER_BIND | \STREAM_SERVER_LISTEN) ?: null;
                 } catch (\Throwable $e) {
                     $errstr = "exception: $e";
+                } finally {
+                    if ($umask !== null) {
+                        \umask($umask);
+                    }
                 }
                 if ($this->server) {
                     if ($type === self::TYPE_TCP) {
@@ -155,7 +189,7 @@ class IpcServer
         /** @psalm-suppress UnsupportedPropertyReferenceUsage */
         $acceptor = &$this->acceptor;
         $listener = $this->listener;
-        $this->watcher = EventLoop::onReadable($this->server, static function (string $watcher, $server) use (&$acceptor, $type, $listener): void {
+        $this->watcher = EventLoop::onReadable($this->server, static function (string $watcher, $server) use (&$acceptor, $type, $listener, $serializer, $maxLength): void {
             if ($listener !== null) {
                 // The listener is non-blocking: a spurious wakeup returns null
                 if (!$client = acceptSocket($listener)) {
@@ -164,7 +198,9 @@ class IpcServer
                 $client = exportSocket($client);
                 $channel = new ChannelledSocket(
                     new ReadableResourceStream($client),
-                    new WritableResourceStream($client)
+                    new WritableResourceStream($client),
+                    $serializer,
+                    $maxLength,
                 );
             } elseif ($type === self::TYPE_FIFO) {
                 $length = \fread($server, 2);
@@ -207,7 +243,9 @@ class IpcServer
                 }
                 $channel = new ChannelledSocket(
                     new ReadableResourceStream($sockets[0]),
-                    new WritableResourceStream($sockets[1])
+                    new WritableResourceStream($sockets[1]),
+                    $serializer,
+                    $maxLength,
                 );
                 async($channel->send(...), new ChannelInitAck);
             } else {
@@ -222,7 +260,9 @@ class IpcServer
                 }
                 $channel = new ChannelledSocket(
                     new ReadableResourceStream($client),
-                    new WritableResourceStream($client)
+                    new WritableResourceStream($client),
+                    $serializer,
+                    $maxLength,
                 );
             }
 
@@ -291,6 +331,12 @@ class IpcServer
                 } catch (\Throwable) {
                 }
             }
+            if ($this->socketDirectory !== null) {
+                try {
+                    @\rmdir($this->socketDirectory);
+                } catch (\Throwable) {
+                }
+            }
         }
     }
 
@@ -301,16 +347,32 @@ class IpcServer
      * watch it with the event loop, and accepted connections are exported to streams.
      * Clients can't recognize a socket file on Windows, so like with TCP, the URI is a file with the endpoint.
      *
+     * @param bool $private Whether only the current user can connect
+     *
      * @return string|null The error, or null on success
      */
-    private function listenUnixWindows(): ?string
+    private function listenUnixWindows(bool $private): ?string
     {
         if (!\extension_loaded('sockets')) {
             return 'the sockets extension is not loaded';
         }
-        $path = $this->uri.'.sock';
-        if (\strlen($path) > 107) { // sun_path is 108 bytes long
-            $path = \sys_get_temp_dir().\DIRECTORY_SEPARATOR.'amp-ipc-'.\bin2hex(\random_bytes(10)).'.sock';
+        if ($private) {
+            // The socket file gets the ACL of its directory when it's created
+            $directory = $this->uri.'-'.\bin2hex(\random_bytes(8));
+            if (\strlen($directory) > 105) {
+                $directory = \sys_get_temp_dir().\DIRECTORY_SEPARATOR.'amp-ipc-'.\bin2hex(\random_bytes(10));
+            }
+            $error = self::createPrivateDirectory($directory);
+            if ($error !== null) {
+                return $error;
+            }
+            $this->socketDirectory = $directory;
+            $path = $directory.\DIRECTORY_SEPARATOR.'s';
+        } else {
+            $path = $this->uri.'.sock';
+            if (\strlen($path) > 107) { // sun_path is 108 bytes long
+                $path = \sys_get_temp_dir().\DIRECTORY_SEPARATOR.'amp-ipc-'.\bin2hex(\random_bytes(10)).'.sock';
+            }
         }
         try {
             @\unlink($path);
@@ -346,7 +408,88 @@ class IpcServer
             @\unlink($path);
         } catch (\Throwable) {
         }
+        if ($this->socketDirectory !== null) {
+            try {
+                @\rmdir($this->socketDirectory);
+            } catch (\Throwable) {
+            }
+            $this->socketDirectory = null;
+        }
         return $error;
+    }
+
+    /**
+     * Creates a directory whose files only the current user can access, on Windows.
+     *
+     * PHP's mkdir() can't set an ACL, and setting one after it would leave a moment where the directory has the ACL of
+     * its parent: .NET creates the directory with its ACL.
+     *
+     * @return string|null The error, or null on success
+     */
+    private static function createPrivateDirectory(string $directory): ?string
+    {
+        // Not the one of PATH
+        $system = \getenv('SystemRoot');
+        if ($system === false || $system === '') {
+            return 'SystemRoot is not set';
+        }
+        $script = \implode('; ', [
+            '$ErrorActionPreference = "Stop"',
+            '$user = [Security.Principal.WindowsIdentity]::GetCurrent().User',
+            '$security = New-Object Security.AccessControl.DirectorySecurity',
+            '$security.SetOwner($user)',
+            '$security.SetAccessRuleProtection($true, $false)',
+            '$security.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($user, "FullControl", '
+                .'"ContainerInherit, ObjectInherit", "None", "Allow")))',
+            '$created = [IO.Directory]::CreateDirectory($env:AMP_IPC_DIRECTORY, $security)',
+            // CreateDirectory() also returns a directory that exists already
+            'if ($created.GetAccessControl().GetOwner([Security.Principal.SecurityIdentifier]) -ne $user) '
+                .'{ throw "The directory belongs to another user" }',
+        ]);
+        try {
+            self::run(
+                [$system.'\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', '-NoProfile', '-NonInteractive', '-Command', $script],
+                // Not in the command, where PowerShell would parse it
+                \getenv() + ['AMP_IPC_DIRECTORY' => $directory],
+            );
+        } catch (\Throwable $e) {
+            return "could not create a directory that only the current user can access: $e";
+        }
+        return null;
+    }
+
+    /**
+     * @param list<string> $command
+     * @param array<string, string> $environment
+     *
+     * @return string The output
+     */
+    private static function run(array $command, array $environment): string
+    {
+        $process = Process::start(self::arguments($command), environment: $environment);
+        // Both at once: the process can block on one while the other is read
+        $errors = async(buffer(...), $process->getStderr());
+        $output = buffer($process->getStdout());
+        $errors = $errors->await();
+        $code = $process->join();
+        if ($code !== 0) {
+            throw new \RuntimeException(\basename($command[0])." exited with $code: $output$errors");
+        }
+        return $output;
+    }
+
+    /**
+     * Process::start() passes each element as one argument, and doesn't start a shell on Windows.
+     *
+     * @param list<string> $arguments
+     *
+     * @return list<string>
+     *
+     * @psalm-taint-escape shell
+     */
+    private static function arguments(array $arguments): array
+    {
+        return $arguments;
     }
 
     public function isClosed(): bool

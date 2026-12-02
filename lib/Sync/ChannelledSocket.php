@@ -6,6 +6,8 @@ use Amp\ByteStream\ReadableStream;
 use Amp\ByteStream\ResourceStream;
 use Amp\ByteStream\StreamException;
 use Amp\ByteStream\WritableStream;
+use Amp\Cancellation;
+use Amp\Serialization\Serializer;
 use SplQueue;
 
 /**
@@ -26,11 +28,18 @@ final class ChannelledSocket implements Channel
     /**
      * Creates a new channel from the given stream objects. Note that $read and $write can be the same object.
      *
+     * @param ?Serializer $serializer The serializer that both ends use. The default is serialize(): it lets the other
+     *                                end create any object, so give one unless you trust it
+     * @param int $maxLength The longest packet to accept in bytes, 0 for no limit
      */
-    public function __construct(private ReadableStream $read, private WritableStream $write)
-    {
+    public function __construct(
+        private ReadableStream $read,
+        private WritableStream $write,
+        ?Serializer $serializer = null,
+        int $maxLength = 0,
+    ) {
         $this->received = new \SplQueue;
-        $this->parser = new ChannelParser($this->received->push(...));
+        $this->parser = new ChannelParser($this->received->push(...), $serializer, $maxLength);
     }
 
     /**
@@ -53,14 +62,14 @@ final class ChannelledSocket implements Channel
      * {@inheritdoc}
      */
     #[\Override]
-    public function receive(): mixed
+    public function receive(?Cancellation $cancellation = null): mixed
     {
         while ($this->received->isEmpty()) {
             try {
                 if ($this->closed) {
                     return null;
                 }
-                $chunk = $this->read->read();
+                $chunk = $this->read->read($cancellation);
             } catch (StreamException $exception) {
                 throw new ChannelException("Reading from the channel failed. Did the context die?", 0, $exception);
             }
@@ -94,8 +103,8 @@ final class ChannelledSocket implements Channel
     /**
      * Don't keep the event loop running while a receive() waits for data.
      *
-     * A receive() can't be cancelled: a caller that stopped waiting for it (a timeout) leaves a read pending, which
-     * would keep the event loop running until the other end sends something or disconnects.
+     * A caller that stopped waiting for a receive() without cancelling it leaves a read pending, which would keep the
+     * event loop running until the other end sends something or disconnects.
      */
     public function unreference(): void
     {

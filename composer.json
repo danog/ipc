@@ -28,9 +28,13 @@
         "php": ">=8.2",
         "amphp/byte-stream": "^2.1.2",
         "amphp/parser": "^1.1.1",
-        "amphp/parallel": "^2.3.1"
+        "amphp/parallel": "^2.3.1",
+        "amphp/process": "^2",
+        "amphp/serialization": "^1",
+        "revolt/event-loop": "^1"
     },
     "suggest": {
+        "ext-posix": "Required for FIFO support",
         "ext-sockets": "Required for UNIX socket support on Windows (TCP is used otherwise)"
     },
     "require-dev": {
