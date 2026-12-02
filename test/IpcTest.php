@@ -245,8 +245,24 @@ class IpcTest extends AsyncTestCase
     public function testPermissions()
     {
         if (\PHP_OS_FAMILY === 'Windows') {
-            $this->expectExceptionMessage('Permissions are not supported on Windows');
-            new IpcServer(permissions: 0600);
+            $server = new IpcServer(permissions: 0600);
+            $path = \substr((string) \file_get_contents($server->getUri()), \strlen('unix://'));
+            // One entry, which gives the current user full control
+            \exec('icacls '.\escapeshellarg($path), $acl);
+            $acl = \implode("\n", $acl);
+            $this->assertSame(1, \substr_count($acl, ':('), $acl);
+            $this->assertStringContainsString(\trim((string) \shell_exec('whoami')).':(I)(F)', \strtolower($acl));
+
+            $accepted = async($server->accept(...));
+            $client = connect($server->getUri());
+            $client->send('ping');
+            $this->assertSame('ping', $accepted->await()->receive());
+            $client->disconnect();
+            $server->close();
+            $this->assertDirectoryDoesNotExist(\dirname($path));
+
+            $this->expectExceptionMessage('On Windows, permissions can only be given to the current user');
+            new IpcServer(permissions: 0660);
         }
 
         $types = [IpcServer::TYPE_AUTO, IpcServer::TYPE_UNIX];

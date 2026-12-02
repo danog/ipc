@@ -7,11 +7,13 @@ use Amp\ByteStream\WritableResourceStream;
 use Amp\DeferredFuture;
 use Amp\Ipc\Sync\ChannelInitAck;
 use Amp\Ipc\Sync\ChannelledSocket;
+use Amp\Process\Process;
 use Amp\Serialization\Serializer;
 use AssertionError;
 use Revolt\EventLoop;
 
 use function Amp\async;
+use function Amp\ByteStream\buffer;
 
 /**
  * @api
@@ -42,6 +44,9 @@ class IpcServer
     /** Path of the UNIX socket a Windows URI file points to */
     private ?string $socketPath = null;
 
+    /** Directory that only the current user can access, holding the socket on Windows */
+    private ?string $socketDirectory = null;
+
     /**
      * @param string       $uri  Local endpoint on which to listen for requests
      * @param self::TYPE_* $type Server type
@@ -49,7 +54,8 @@ class IpcServer
      *                                 clients create any object, so give one unless you trust them
      * @param int          $maxLength The longest packet to accept in bytes, 0 for no limit
      * @param ?int         $permissions The permissions of the UNIX socket or FIFO, such as 0600. TCP isn't used then,
-     *                                  since any user of the machine can connect to it. Not supported on Windows.
+     *                                  since any user of the machine can connect to it. On Windows, only the current
+     *                                  user can be given permissions, and the socket needs ext-sockets.
      */
     public function __construct(
         string $uri = '',
@@ -76,12 +82,13 @@ class IpcServer
             $type = self::TYPE_UNIX | self::TYPE_FIFO | self::TYPE_TCP;
         }
         if ($permissions !== null) {
-            if ($isWindows) {
-                throw new \RuntimeException("Permissions are not supported on Windows");
-            }
             $type &= ~self::TYPE_TCP;
             if (!$type) {
                 throw new \RuntimeException("Permissions are not supported with TCP");
+            }
+            // Windows has ACLs instead of groups: only the owner-only modes have an equivalent
+            if ($isWindows && $permissions & 0077) {
+                throw new \RuntimeException("On Windows, permissions can only be given to the current user, such as 0600");
             }
         }
 
@@ -103,7 +110,7 @@ class IpcServer
         $errors = [];
         foreach ($types as $type) {
             if ($type === self::TYPE_UNIX && $isWindows) {
-                $error = $this->listenUnixWindows();
+                $error = $this->listenUnixWindows($permissions !== null);
                 if ($error === null) {
                     break;
                 }
@@ -324,6 +331,12 @@ class IpcServer
                 } catch (\Throwable) {
                 }
             }
+            if ($this->socketDirectory !== null) {
+                try {
+                    @\rmdir($this->socketDirectory);
+                } catch (\Throwable) {
+                }
+            }
         }
     }
 
@@ -334,16 +347,32 @@ class IpcServer
      * watch it with the event loop, and accepted connections are exported to streams.
      * Clients can't recognize a socket file on Windows, so like with TCP, the URI is a file with the endpoint.
      *
+     * @param bool $private Whether only the current user can connect
+     *
      * @return string|null The error, or null on success
      */
-    private function listenUnixWindows(): ?string
+    private function listenUnixWindows(bool $private): ?string
     {
         if (!\extension_loaded('sockets')) {
             return 'the sockets extension is not loaded';
         }
-        $path = $this->uri.'.sock';
-        if (\strlen($path) > 107) { // sun_path is 108 bytes long
-            $path = \sys_get_temp_dir().\DIRECTORY_SEPARATOR.'amp-ipc-'.\bin2hex(\random_bytes(10)).'.sock';
+        if ($private) {
+            // The socket file gets the ACL of its directory when it's created
+            $directory = $this->uri.'-'.\bin2hex(\random_bytes(8));
+            if (\strlen($directory) > 105) {
+                $directory = \sys_get_temp_dir().\DIRECTORY_SEPARATOR.'amp-ipc-'.\bin2hex(\random_bytes(10));
+            }
+            $error = self::createPrivateDirectory($directory);
+            if ($error !== null) {
+                return $error;
+            }
+            $this->socketDirectory = $directory;
+            $path = $directory.\DIRECTORY_SEPARATOR.'s';
+        } else {
+            $path = $this->uri.'.sock';
+            if (\strlen($path) > 107) { // sun_path is 108 bytes long
+                $path = \sys_get_temp_dir().\DIRECTORY_SEPARATOR.'amp-ipc-'.\bin2hex(\random_bytes(10)).'.sock';
+            }
         }
         try {
             @\unlink($path);
@@ -379,7 +408,80 @@ class IpcServer
             @\unlink($path);
         } catch (\Throwable) {
         }
+        if ($this->socketDirectory !== null) {
+            try {
+                @\rmdir($this->socketDirectory);
+            } catch (\Throwable) {
+            }
+            $this->socketDirectory = null;
+        }
         return $error;
+    }
+
+    /**
+     * Creates a directory whose files only the current user can access, on Windows.
+     *
+     * @return string|null The error, or null on success
+     */
+    private static function createPrivateDirectory(string $directory): ?string
+    {
+        // Not the ones of PATH
+        $system = \getenv('SystemRoot');
+        if ($system === false || $system === '') {
+            return 'SystemRoot is not set';
+        }
+        $system .= '\\System32\\';
+        try {
+            $account = self::run([$system.'whoami.exe', '/user', '/fo', 'csv', '/nh']);
+            $sid = \str_getcsv(\trim($account), escape: '')[1] ?? '';
+            if (!\str_starts_with($sid, 'S-')) {
+                return "could not find the SID of the current user in: $account";
+            }
+            if (!\mkdir($directory)) {
+                return "could not create the directory $directory";
+            }
+            try {
+                // Only the current user, also for the files that will be created in it
+                self::run([$system.'icacls.exe', $directory, '/inheritance:r', '/grant:r', "*$sid:(OI)(CI)F"]);
+            } catch (\Throwable $e) {
+                @\rmdir($directory);
+                throw $e;
+            }
+        } catch (\Throwable $e) {
+            return "could not create a directory that only the current user can access: $e";
+        }
+        return null;
+    }
+
+    /**
+     * @param list<string> $command
+     *
+     * @return string The output
+     */
+    private static function run(array $command): string
+    {
+        $process = Process::start(self::arguments($command));
+        $output = buffer($process->getStdout());
+        $errors = buffer($process->getStderr());
+        $code = $process->join();
+        if ($code !== 0) {
+            throw new \RuntimeException(\basename($command[0])." exited with $code: $output$errors");
+        }
+        return $output;
+    }
+
+    /**
+     * Process::start() passes each element as one argument, and doesn't start a shell on Windows.
+     *
+     * @param list<string> $arguments
+     *
+     * @return list<string>
+     *
+     * @psalm-taint-escape shell
+     */
+    private static function arguments(array $arguments): array
+    {
+        return $arguments;
     }
 
     public function isClosed(): bool

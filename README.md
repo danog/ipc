@@ -35,6 +35,9 @@ $server = listen($uri, $serializer, maxLength: 1_000_000, permissions: 0600); //
 $client = connect($uri, serializer: $serializer, maxLength: 1_000_000);
 ```
 
+On Windows, `permissions` puts the socket in a new directory that only the current user can access, so it needs
+`ext-sockets` and accepts only modes for the owner, such as `0600`.
+
 ## Example
 
 Server:
