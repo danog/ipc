@@ -421,32 +421,37 @@ class IpcServer
     /**
      * Creates a directory whose files only the current user can access, on Windows.
      *
+     * PHP's mkdir() can't set an ACL, and setting one after it would leave a moment where the directory has the ACL of
+     * its parent: .NET creates the directory with its ACL.
+     *
      * @return string|null The error, or null on success
      */
     private static function createPrivateDirectory(string $directory): ?string
     {
-        // Not the ones of PATH
+        // Not the one of PATH
         $system = \getenv('SystemRoot');
         if ($system === false || $system === '') {
             return 'SystemRoot is not set';
         }
-        $system .= '\\System32\\';
+        $script = \implode('; ', [
+            '$ErrorActionPreference = "Stop"',
+            '$user = [Security.Principal.WindowsIdentity]::GetCurrent().User',
+            '$security = New-Object Security.AccessControl.DirectorySecurity',
+            '$security.SetOwner($user)',
+            '$security.SetAccessRuleProtection($true, $false)',
+            '$security.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($user, "FullControl", '
+                .'"ContainerInherit, ObjectInherit", "None", "Allow")))',
+            '$created = [IO.Directory]::CreateDirectory($env:AMP_IPC_DIRECTORY, $security)',
+            // CreateDirectory() also returns a directory that exists already
+            'if ($created.GetAccessControl().GetOwner([Security.Principal.SecurityIdentifier]) -ne $user) '
+                .'{ throw "The directory belongs to another user" }',
+        ]);
         try {
-            $account = self::run([$system.'whoami.exe', '/user', '/fo', 'csv', '/nh']);
-            $sid = \str_getcsv(\trim($account), escape: '')[1] ?? '';
-            if (!\str_starts_with($sid, 'S-')) {
-                return "could not find the SID of the current user in: $account";
-            }
-            if (!\mkdir($directory)) {
-                return "could not create the directory $directory";
-            }
-            try {
-                // Only the current user, also for the files that will be created in it
-                self::run([$system.'icacls.exe', $directory, '/inheritance:r', '/grant:r', "*$sid:(OI)(CI)F"]);
-            } catch (\Throwable $e) {
-                @\rmdir($directory);
-                throw $e;
-            }
+            self::run(
+                [$system.'\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', '-NoProfile', '-NonInteractive', '-Command', $script],
+                // Not in the command, where PowerShell would parse it
+                \getenv() + ['AMP_IPC_DIRECTORY' => $directory],
+            );
         } catch (\Throwable $e) {
             return "could not create a directory that only the current user can access: $e";
         }
@@ -455,14 +460,17 @@ class IpcServer
 
     /**
      * @param list<string> $command
+     * @param array<string, string> $environment
      *
      * @return string The output
      */
-    private static function run(array $command): string
+    private static function run(array $command, array $environment): string
     {
-        $process = Process::start(self::arguments($command));
+        $process = Process::start(self::arguments($command), environment: $environment);
+        // Both at once: the process can block on one while the other is read
+        $errors = async(buffer(...), $process->getStderr());
         $output = buffer($process->getStdout());
-        $errors = buffer($process->getStderr());
+        $errors = $errors->await();
         $code = $process->join();
         if ($code !== 0) {
             throw new \RuntimeException(\basename($command[0])." exited with $code: $output$errors");

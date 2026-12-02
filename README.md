@@ -35,6 +35,8 @@ $server = listen($uri, $serializer, maxLength: 1_000_000, permissions: 0600); //
 $client = connect($uri, serializer: $serializer, maxLength: 1_000_000);
 ```
 
+Put the URI in a directory that other users can't write to: they could replace the endpoint there.
+
 On Windows, `permissions` puts the socket in a new directory that only the current user can access, so it needs
 `ext-sockets` and accepts only modes for the owner, such as `0600`.
 

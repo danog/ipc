@@ -242,16 +242,29 @@ class IpcTest extends AsyncTestCase
         $server->close();
     }
 
+    private static function acl(string $path): string
+    {
+        \exec('icacls '.\escapeshellarg($path), $output);
+        return \implode("\n", $output);
+    }
+
     public function testPermissions()
     {
         if (\PHP_OS_FAMILY === 'Windows') {
-            $server = new IpcServer(permissions: 0600);
+            // A directory whose files every user can access
+            $shared = \sys_get_temp_dir().'\\amp-ipc-shared-'.\bin2hex(\random_bytes(8));
+            \mkdir($shared);
+            \exec('icacls '.\escapeshellarg($shared).' /grant '.\escapeshellarg('*S-1-5-32-545:(OI)(CI)F'), $output, $code);
+            $this->assertSame(0, $code, \implode("\n", $output));
+            \touch($shared.'\\file');
+            $this->assertStringContainsString('BUILTIN\\Users:(I)(F)', self::acl($shared.'\\file'));
+            \unlink($shared.'\\file');
+
+            $server = new IpcServer($shared.'\\uri', permissions: 0600);
             $path = \substr((string) \file_get_contents($server->getUri()), \strlen('unix://'));
-            // One entry, which gives the current user full control
-            \exec('icacls '.\escapeshellarg($path), $acl);
-            $acl = \implode("\n", $acl);
-            $this->assertSame(1, \substr_count($acl, ':('), $acl);
-            $this->assertStringContainsString(\trim((string) \shell_exec('whoami')).':(I)(F)', \strtolower($acl));
+            $acl = self::acl($path);
+            $this->assertStringNotContainsString('BUILTIN\\Users', $acl);
+            $this->assertStringContainsString(\trim((string) \shell_exec('whoami')).':(i)(f)', \strtolower($acl));
 
             $accepted = async($server->accept(...));
             $client = connect($server->getUri());
@@ -260,6 +273,7 @@ class IpcTest extends AsyncTestCase
             $client->disconnect();
             $server->close();
             $this->assertDirectoryDoesNotExist(\dirname($path));
+            \rmdir($shared);
 
             $this->expectExceptionMessage('On Windows, permissions can only be given to the current user');
             new IpcServer(permissions: 0660);
